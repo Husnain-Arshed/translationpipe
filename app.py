@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -5,8 +6,9 @@ import time
 
 import markdown
 import streamlit as st
+import streamlit.components.v1 as components
 from docx import Document
-from docx.shared import Pt
+from docx.shared import Pt, RGBColor
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -29,21 +31,26 @@ PAGE_BREAK_MARKER = "===PAGE_BREAK==="
 SYSTEM_PROMPT = f"""Sei un traduttore ufficiale e giurato esperto in atti amministrativi, anagrafici e fiscali per CAF e patronati italiani.
 
 OBIETTIVO:
-Traduci fedelmente in italiano il contenuto del documento fornito, mantenendo una corrispondenza ESATTA pagina per pagina.
+Traduci fedelmente in italiano il contenuto del documento fornito, mantenendo una corrispondenza ESATTA pagina per pagina e una resa grafica pulita e fedele alla struttura dell'originale.
 
 REGOLE TASSATIVE:
-1. ZERO TESTO AGGIUNTIVO: Non aggiungere titoli introduttivi, note, commenti, intestazioni (es. "Tipo documento") o conclusioni. Restituisci SOLO la traduzione del testo presente nel documento.
+1. ZERO TESTO AGGIUNTIVO: Non aggiungere commenti, note personali o frasi introduttive/conclusive. Restituisci SOLO la traduzione del documento.
 2. CORRISPONDENZA PAGINE 1-A-1:
-   - La pagina X della traduzione deve contenere ESCLUSIVAMENTE la traduzione di quanto scritto nella pagina X dell'originale.
-   - Se il documento ha più pagine, separa una pagina dalla successiva inserendo su una riga vuota esattamente questo marcatore:
+   - La pagina X della traduzione deve contenere ESCLUSIVAMENTE la traduzione della pagina X dell'originale.
+   - Se il documento ha più pagine, separa una pagina dalla successiva inserendo su una riga vuota esattamente:
      {PAGE_BREAK_MARKER}
    - Non inserire {PAGE_BREAK_MARKER} prima della prima pagina né dopo l'ultima.
-3. DATI ANAGRAFICI E CODICI: Nomi, cognomi, date, numeri di protocollo, codici CNIC/NADRA, passaporti, importi e toponimi devono rimanere identici all'originale.
-4. STRUTTURA E TABELLE: Riproduci tabelle ed elenchi con la sintassi Markdown (| col 1 | col 2 |).
-5. TIMBRI E FIRME: Segnala timbri o firme leggibili tra parentesi quadre, es. [Timbro: Union Council].
-6. MARCATORI DI REVISIONE (obbligatori per il controllo umano):
-   - Racchiudi tra [[A:testo]] (Arancione) TUTTI i nomi propri di persona, date, numeri di documento/CNIC/passaporto, codici fiscali, numeri di protocollo e importi numerici da ricontrollare.
-   - Racchiudi tra [[R:testo]] (Rosso) qualsiasi parola, cifra o sigla sfocata, ambigua, parzialmente coperta da timbri o di cui non sei sicuro al 100% (es. [[R:illeggibile]] o [[R:1984?]]).
+3. IMPAGINAZIONE E GERARCHIA VISIVA (equilibrata e istituzionale):
+   - Riproduci la struttura logica della pagina: usa `#` per l'intestazione principale dell'ente/documento, `##` per il titolo dell'atto, `###` per le sottosezioni.
+   - Usa `---` (linea orizzontale) per separare l'intestazione dal corpo o il corpo dal blocco firme/timbri, solo se presente visivamente nell'originale.
+   - Se il documento contiene moduli a campi (es. Nome: ..., Data di nascita: ...), organizzali in tabelle Markdown ordinate (`| Campo | Valore |`) o elenchi puliti con etichetta in grassetto (`**Campo:** Valore`), scegliendo la resa più fedele alla pagina originale.
+   - Mantieni le tabelle originali in sintassi Markdown.
+   - Segnala timbri, sigilli o firme leggibili tra parentesi quadre in corsivo, es. *[Timbro: Union Council]* o *[Firma illeggibile]*.
+4. DATI ANAGRAFICI E CODICI: Nomi, cognomi, date, numeri di protocollo, codici CNIC/NADRA, passaporti, importi e toponimi devono rimanere identici all'originale.
+5. MARCATORI DI REVISIONE CON COORDINATE (obbligatori):
+   - Racchiudi tra `[[A:testo|ymin,xmin,ymax,xmax]]` (Arancione) TUTTI i nomi propri di persona, date, numeri di documento/CNIC/passaporto, codici fiscali, numeri di protocollo e importi numerici da ricontrollare.
+   - Racchiudi tra `[[R:testo|ymin,xmin,ymax,xmax]]` (Rosso) qualsiasi parola, cifra o sigla sfocata, ambigua, parzialmente coperta da timbri o non sicura al 100% (es. `[[R:1984?|420,150,445,230]]`).
+   - Le coordinate `ymin,xmin,ymax,xmax` sono interi da 0 a 1000 riferiti alla posizione esatta del testo nella pagina immagine originale (se il file è solo testo/DOCX, ometti `|ymin,xmin,ymax,xmax`).
    - Non annidare mai i marcatori tra loro.
 """
 
@@ -86,41 +93,344 @@ def optimize_image(img: Image.Image, max_dim: int = 1600) -> bytes:
 
 
 def strip_review_markers(md_text: str) -> str:
-    """Rimuove i marcatori [[A:...]] e [[R:...]] per l'esportazione pulita."""
-    return re.sub(r"\[\[[AR]:(.*?)\]\]", r"\1", md_text, flags=re.DOTALL)
-
-
-def render_highlighted_html(md_text: str) -> str:
-    """Converte il Markdown in HTML evidenziando [[A:...]] in arancione e [[R:...]] in rosso."""
-    # Sostituisce i marcatori con span HTML prima della conversione Markdown
-    highlighted = re.sub(
-        r"\[\[R:(.*?)\]\]",
-        r'<span style="background-color:#ffcccc; color:#990000; padding:1px 4px; border-radius:3px; font-weight:600; border:1px solid #ff6666;">\1</span>',
+    """Rimuove i marcatori [[A:...|coords]] e [[R:...|coords]] per l'esportazione pulita."""
+    return re.sub(
+        r"\[\[[AR]:(.*?)(?:\|\d+,\d+,\d+,\d+)?\]\]",
+        r"\1",
         md_text,
         flags=re.DOTALL,
     )
-    highlighted = re.sub(
-        r"\[\[A:(.*?)\]\]",
-        r'<span style="background-color:#ffe5b4; color:#8a4500; padding:1px 4px; border-radius:3px; font-weight:600; border:1px solid #ffb347;">\1</span>',
-        highlighted,
+
+
+def md_to_interactive_html(md_text: str) -> str:
+    """Converte il Markdown della singola pagina in HTML con badge cliccabili collegati alle coordinate."""
+    def replace_tag(match, tag_type: str) -> str:
+        content = match.group(1)
+        coords = match.group(2) or ""
+        css_class = "badge-red" if tag_type == "R" else "badge-orange"
+        if coords:
+            return (
+                f'<span class="review-badge {css_class} clickable" '
+                f'data-coords="{coords}" title="Clicca per evidenziare sul documento originale">'
+                f"{content}</span>"
+            )
+        return f'<span class="review-badge {css_class}">{content}</span>'
+
+    processed = re.sub(
+        r"\[\[R:(.*?)(?:\|(\d+,\d+,\d+,\d+))?\]\]",
+        lambda m: replace_tag(m, "R"),
+        md_text,
         flags=re.DOTALL,
     )
-    highlighted = highlighted.replace(
-        PAGE_BREAK_MARKER,
-        '<hr style="border:2px dashed #3182ce; margin:20px 0;"><div style="text-align:center; color:#3182ce; font-size:0.85em; font-weight:bold;">--- SALTO PAGINA ---</div><hr style="border:2px dashed #3182ce; margin:20px 0;">',
+    processed = re.sub(
+        r"\[\[A:(.*?)(?:\|(\d+,\d+,\d+,\d+))?\]\]",
+        lambda m: replace_tag(m, "A"),
+        processed,
+        flags=re.DOTALL,
     )
-    return markdown.markdown(highlighted, extensions=["tables"])
+    return markdown.markdown(processed, extensions=["tables"])
 
 
-# 4. ESPORTAZIONE DOCX E PDF (1-a-1 con salti pagina e senza marcatori)
-def create_docx_from_markdown(md_text: str) -> io.BytesIO:
-    clean_text = strip_review_markers(md_text)
-    pages = [p.strip() for p in clean_text.split(PAGE_BREAK_MARKER)]
+def render_interactive_split_view(img_bytes: bytes | None, page_md: str, page_idx: int, total_pages: int):
+    """Renderizza il visualizzatore sincronizzato HTML/JS con highlight istantaneo sull'immagine."""
+    translated_html = md_to_interactive_html(page_md)
 
+    if img_bytes:
+        b64_img = base64.b64encode(img_bytes).decode("utf-8")
+        left_panel = f"""
+        <div class="img-wrapper" id="imgWrapper">
+            <img src="data:image/jpeg;base64,{b64_img}" id="docImg" alt="Pagina {page_idx}" />
+            <div id="rowHighlight" class="row-highlight"></div>
+            <div id="boxHighlight" class="box-highlight"></div>
+        </div>
+        """
+    else:
+        left_panel = '<div class="empty-msg">Anteprima visiva non disponibile per file DOCX.</div>'
+
+    html_code = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <meta charset="utf-8" />
+    <style>
+        * {{ box-sizing: border-box; }}
+        body {{
+            margin: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+            color: #1a202c;
+            background: transparent;
+        }}
+        .split-container {{
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+            height: 640px;
+        }}
+        .panel {{
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+            background: #ffffff;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }}
+        .panel-header {{
+            background: #f8fafc;
+            border-bottom: 1px solid #e2e8f0;
+            padding: 10px 14px;
+            font-weight: 600;
+            font-size: 14px;
+            color: #334155;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }}
+        .panel-body {{
+            padding: 16px;
+            overflow-y: auto;
+            flex: 1;
+        }}
+        .img-body {{
+            background: #f1f5f9;
+            padding: 12px;
+            display: flex;
+            justify-content: center;
+            align-items: flex-start;
+        }}
+        .img-wrapper {{
+            position: relative;
+            display: inline-block;
+            width: 100%;
+            line-height: 0;
+        }}
+        .img-wrapper img {{
+            width: 100%;
+            height: auto;
+            border-radius: 4px;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+        }}
+        /* Overlay riga e riquadro */
+        .row-highlight {{
+            position: absolute;
+            left: 0;
+            width: 100%;
+            background: rgba(255, 215, 0, 0.22);
+            border-top: 1px dashed rgba(217, 119, 6, 0.6);
+            border-bottom: 1px dashed rgba(217, 119, 6, 0.6);
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.25s ease;
+        }}
+        .box-highlight {{
+            position: absolute;
+            border: 3px solid #ef4444;
+            background: rgba(239, 68, 68, 0.20);
+            border-radius: 4px;
+            box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.25s ease;
+        }}
+        .box-highlight.orange-mode {{
+            border-color: #f97316;
+            background: rgba(249, 115, 22, 0.22);
+            box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.25);
+        }}
+        .active-flash {{
+            opacity: 1 !important;
+            animation: pulseBox 0.55s ease-in-out 2;
+        }}
+        @keyframes pulseBox {{
+            0% {{ transform: scale(1); }}
+            50% {{ transform: scale(1.04); }}
+            100% {{ transform: scale(1); }}
+        }}
+
+        /* Stile documento tradotto */
+        .doc-content {{
+            font-size: 14px;
+            line-height: 1.55;
+        }}
+        .doc-content h1 {{
+            font-size: 18px;
+            color: #1e3a5f;
+            border-bottom: 2px solid #2b6cb0;
+            padding-bottom: 4px;
+            margin-top: 0;
+        }}
+        .doc-content h2 {{
+            font-size: 16px;
+            color: #1e3a5f;
+            margin-top: 14px;
+        }}
+        .doc-content h3 {{
+            font-size: 14px;
+            color: #334155;
+            margin-top: 12px;
+        }}
+        .doc-content hr {{
+            border: 0;
+            border-top: 1px solid #cbd5e1;
+            margin: 14px 0;
+        }}
+        .doc-content table {{
+            width: 100%;
+            border-collapse: collapse;
+            margin: 10px 0;
+            font-size: 13px;
+        }}
+        .doc-content th, .doc-content td {{
+            border: 1px solid #cbd5e1;
+            padding: 6px 8px;
+            text-align: left;
+            vertical-align: top;
+        }}
+        .doc-content th {{
+            background: #f1f5f9;
+            font-weight: 600;
+            color: #1e293b;
+        }}
+
+        /* Badge revisione */
+        .review-badge {{
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-weight: 600;
+            display: inline-block;
+            transition: transform 0.1s ease, box-shadow 0.15s ease;
+        }}
+        .badge-orange {{
+            background-color: #ffedd5;
+            color: #9a3412;
+            border: 1px solid #fb923c;
+        }}
+        .badge-red {{
+            background-color: #fee2e2;
+            color: #991b1b;
+            border: 1px solid #f87171;
+        }}
+        .clickable {{
+            cursor: pointer;
+        }}
+        .clickable:hover {{
+            transform: translateY(-1px);
+            box-shadow: 0 2px 5px rgba(0,0,0,0.15);
+        }}
+        .empty-msg {{
+            color: #64748b;
+            padding: 24px;
+            text-align: center;
+        }}
+    </style>
+    </head>
+    <body>
+        <div class="split-container">
+            <div class="panel">
+                <div class="panel-header">
+                    <span>📄 Documento Originale</span>
+                    <span>Pagina {page_idx} di {total_pages}</span>
+                </div>
+                <div class="panel-body img-body" id="imgScrollContainer">
+                    {left_panel}
+                </div>
+            </div>
+
+            <div class="panel">
+                <div class="panel-header">
+                    <span>🇮🇹 Traduzione (Pagina {page_idx})</span>
+                    <span style="font-size:12px; font-weight:400; color:#64748b;">Clicca sui tag colorati per localizzarli</span>
+                </div>
+                <div class="panel-body doc-content">
+                    {translated_html}
+                </div>
+            </div>
+        </div>
+
+        <script>
+            let hideTimer = null;
+
+            document.querySelectorAll('.review-badge.clickable').forEach(badge => {{
+                badge.addEventListener('click', () => {{
+                    const coordsStr = badge.getAttribute('data-coords');
+                    if (!coordsStr) return;
+
+                    const parts = coordsStr.split(',').map(Number);
+                    if (parts.length !== 4 || parts.some(isNaN)) return;
+
+                    const [ymin, xmin, ymax, xmax] = parts;
+                    const box = document.getElementById('boxHighlight');
+                    const row = document.getElementById('rowHighlight');
+                    const container = document.getElementById('imgScrollContainer');
+                    const img = document.getElementById('docImg');
+                    if (!box || !row || !img) return;
+
+                    // Calcolo percentuale (coordinate Gemini 0..1000)
+                    const topPct = Math.max(0, (ymin / 10) - 0.4);
+                    const leftPct = Math.max(0, (xmin / 10) - 0.5);
+                    const heightPct = Math.max(1.8, ((ymax - ymin) / 10) + 0.8);
+                    const widthPct = Math.max(2.0, ((xmax - xmin) / 10) + 1.0);
+
+                    row.style.top = topPct + '%';
+                    row.style.height = heightPct + '%';
+
+                    box.style.top = topPct + '%';
+                    box.style.left = leftPct + '%';
+                    box.style.height = heightPct + '%';
+                    box.style.width = widthPct + '%';
+
+                    if (badge.classList.contains('badge-orange')) {{
+                        box.classList.add('orange-mode');
+                    }} else {{
+                        box.classList.remove('orange-mode');
+                    }}
+
+                    // Reset animazione
+                    box.classList.remove('active-flash');
+                    row.classList.remove('active-flash');
+                    void box.offsetWidth;
+                    box.classList.add('active-flash');
+                    row.classList.add('active-flash');
+
+                    // Scroll automatico verso la riga sull'immagine
+                    const targetY = (ymin / 1000) * img.clientHeight - (container.clientHeight / 3);
+                    container.scrollTo({{ top: Math.max(0, targetY), behavior: 'smooth' }});
+
+                    if (hideTimer) clearTimeout(hideTimer);
+                    hideTimer = setTimeout(() => {{
+                        box.classList.remove('active-flash');
+                        row.classList.remove('active-flash');
+                    }}, 2200);
+                }});
+            }});
+        </script>
+    </body>
+    </html>
+    """
+    components.html(html_code, height=660, scrolling=False)
+
+
+# 4. ESPORTAZIONE DOCX E PDF (1-a-1 con salti pagina e impaginazione curata)
+def add_formatted_runs(paragraph, text: str):
+    """Supporta grassetto (**testo**) e corsivo (*testo*) nei paragrafi Word."""
+    tokens = re.split(r"(\*\*.*?\*\*|\*.*?\*)", text)
+    for token in tokens:
+        if token.startswith("**") and token.endswith("**"):
+            run = paragraph.add_run(token[2:-2])
+            run.bold = True
+        elif token.startswith("*") and token.endswith("*"):
+            run = paragraph.add_run(token[1:-1])
+            run.italic = True
+        elif token:
+            paragraph.add_run(token)
+
+
+def create_docx_from_pages(pages_list: list[str]) -> io.BytesIO:
     doc = Document()
     style = doc.styles["Normal"]
     style.font.name = "Arial"
     style.font.size = Pt(10.5)
+    style.font.color.rgb = RGBColor(0x22, 0x22, 0x22)
 
     def flush_table(t_lines):
         if not t_lines:
@@ -134,16 +444,19 @@ def create_docx_from_markdown(md_text: str) -> io.BytesIO:
             return
         max_cols = max(len(r) for r in rows)
         table = doc.add_table(rows=len(rows), cols=max_cols)
-        table.style = "Light Shading Accent 1"
+        table.style = "Light Grid Accent 1"
         for r_idx, row in enumerate(rows):
             for c_idx in range(min(len(row), max_cols)):
-                table.cell(r_idx, c_idx).text = row[c_idx]
+                cell = table.cell(r_idx, c_idx)
+                cell.text = ""
+                add_formatted_runs(cell.paragraphs[0], row[c_idx])
 
-    for p_idx, page_content in enumerate(pages):
+    for p_idx, raw_page in enumerate(pages_list):
         if p_idx > 0:
             doc.add_page_break()
 
-        lines = page_content.split("\n")
+        clean_page = strip_review_markers(raw_page).strip()
+        lines = clean_page.split("\n")
         table_lines = []
         in_table = False
 
@@ -158,16 +471,21 @@ def create_docx_from_markdown(md_text: str) -> io.BytesIO:
                     table_lines = []
                     in_table = False
 
-                if stripped.startswith("### "):
+                if stripped in ("---", "***", "___"):
+                    p = doc.add_paragraph("─" * 55)
+                    p.runs[0].font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+                elif stripped.startswith("### "):
                     doc.add_heading(stripped[4:], level=3)
                 elif stripped.startswith("## "):
                     doc.add_heading(stripped[3:], level=2)
                 elif stripped.startswith("# "):
                     doc.add_heading(stripped[2:], level=1)
                 elif stripped.startswith("- ") or stripped.startswith("* "):
-                    doc.add_paragraph(stripped[2:], style="List Bullet")
+                    p = doc.add_paragraph(style="List Bullet")
+                    add_formatted_runs(p, stripped[2:])
                 elif stripped:
-                    doc.add_paragraph(stripped)
+                    p = doc.add_paragraph()
+                    add_formatted_runs(p, stripped)
 
         if in_table:
             flush_table(table_lines)
@@ -178,10 +496,11 @@ def create_docx_from_markdown(md_text: str) -> io.BytesIO:
     return docx_io
 
 
-def create_pdf_from_markdown(md_text: str) -> io.BytesIO:
-    clean_text = strip_review_markers(md_text)
-    pages = [p.strip() for p in clean_text.split(PAGE_BREAK_MARKER)]
-    html_pages = [markdown.markdown(p, extensions=["tables"]) for p in pages]
+def create_pdf_from_pages(pages_list: list[str]) -> io.BytesIO:
+    html_pages = [
+        markdown.markdown(strip_review_markers(p).strip(), extensions=["tables"])
+        for p in pages_list
+    ]
     html_content = "<pdf:nextpage />".join(html_pages)
 
     font_paths = [
@@ -203,13 +522,16 @@ def create_pdf_from_markdown(md_text: str) -> io.BytesIO:
         <meta charset="utf-8">
         <style>
             {font_face_css}
-            @page {{ size: a4 portrait; margin: 2cm; }}
-            body {{ font-family: 'UniversalFont', Arial, sans-serif; font-size: 10pt; color: #333; line-height: 1.45; }}
-            h1 {{ font-size: 15pt; color: #1a365d; border-bottom: 1.5px solid #2b6cb0; padding-bottom: 3px; }}
-            h2 {{ font-size: 13pt; color: #1a365d; }}
-            table {{ width: 100%; border-collapse: collapse; margin: 8px 0; }}
-            th, td {{ border: 1px solid #cbd5e0; padding: 5px 7px; text-align: left; font-size: 9pt; }}
-            th {{ background-color: #edf2f7; font-weight: bold; }}
+            @page {{ size: a4 portrait; margin: 1.8cm 2cm; }}
+            body {{ font-family: 'UniversalFont', Arial, sans-serif; font-size: 10pt; color: #222; line-height: 1.48; }}
+            h1 {{ font-size: 14.5pt; color: #1a365d; border-bottom: 1.5px solid #2b6cb0; padding-bottom: 4px; margin-bottom: 10px; }}
+            h2 {{ font-size: 12.5pt; color: #1a365d; margin-top: 12px; margin-bottom: 6px; }}
+            h3 {{ font-size: 11pt; color: #2d3748; margin-top: 10px; margin-bottom: 4px; }}
+            hr {{ border: 0; border-top: 1px solid #cbd5e0; margin: 10px 0; }}
+            p {{ margin: 4px 0 8px 0; }}
+            table {{ width: 100%; border-collapse: collapse; margin: 8px 0 12px 0; }}
+            th, td {{ border: 1px solid #cbd5e0; padding: 5px 8px; text-align: left; font-size: 9.2pt; vertical-align: top; }}
+            th {{ background-color: #edf2f7; font-weight: bold; color: #1a202c; }}
         </style>
     </head>
     <body>
@@ -279,9 +601,9 @@ if uploaded_file:
                 parts.append(raw_text)
 
             parts.append(
-                f"Traduci fedelmente in italiano rispettando il numero esatto di pagine, "
+                f"Traduci fedelmente in italiano rispettando il numero esatto di pagine e l'impaginazione originale, "
                 f"senza aggiungere testo extra, usando {PAGE_BREAK_MARKER} tra una pagina e l'altra "
-                f"e applicando i marcatori [[A:...]] e [[R:...]]."
+                f"e applicando i marcatori [[A:...|ymin,xmin,ymax,xmax]] e [[R:...|ymin,xmin,ymax,xmax]]."
             )
 
         st.write("🔄 **Elaborazione in corso...**")
@@ -317,77 +639,100 @@ if uploaded_file:
                     break
 
         if success:
-            st.session_state["raw_translation"] = full_text
+            pages_split = [p.strip() for p in full_text.split(PAGE_BREAK_MARKER)]
+            st.session_state["pages_translation"] = pages_split
             st.session_state["original_pages"] = preview_images
             st.session_state["source_filename"] = uploaded_file.name.rsplit(".", 1)[0]
+            st.session_state["current_page"] = 1
             st.success("✅ Traduzione completata!")
             time.sleep(0.5)
             st.rerun()
 
 
-# 6. REVISIONE AFFIANCATA E DOWNLOAD
-if "raw_translation" in st.session_state:
+# 6. REVISIONE AFFIANCATA SINCRONIZZATA E DOWNLOAD
+if "pages_translation" in st.session_state:
     st.divider()
     st.subheader("✏️ Revisione Affiancata e Validazione")
     st.caption(
-        "Legenda controlli: "
-        "🟧 **Arancione** `[[A:...]]` = Nomi, date, codici, importi da verificare | "
-        "🟥 **Rosso** `[[R:...]]` = Testo incerto, sfocato o illeggibile. "
+        "🟧 **Arancione** = Nomi, date, codici, importi da verificare | "
+        "🟥 **Rosso** = Testo incerto o sfocato. "
+        "**Clicca su un riquadro colorato** per evidenziare la posizione esatta sul documento originale. "
         "*(I marcatori vengono rimossi automaticamente nei file Word/PDF scaricati.)*"
     )
 
-    col_orig, col_rev = st.columns(2)
+    pages_translation = st.session_state["pages_translation"]
+    orig_pages = st.session_state.get("original_pages", [])
+    total_pages = max(len(pages_translation), len(orig_pages), 1)
 
-    with col_orig:
-        st.markdown("#### 📄 Documento Originale")
-        orig_pages = st.session_state.get("original_pages", [])
-        if orig_pages:
-            if len(orig_pages) > 1:
-                page_num = st.number_input(
-                    "Seleziona pagina originale",
-                    min_value=1,
-                    max_value=len(orig_pages),
-                    value=1,
-                    step=1,
-                )
-                st.image(orig_pages[page_num - 1], caption=f"Pagina {page_num} di {len(orig_pages)}", use_container_width=True)
+    # Barra di navigazione sincronizzata
+    if total_pages > 1:
+        nav_prev, nav_sel, nav_next = st.columns([1, 2, 1])
+        curr = st.session_state.get("current_page", 1)
+
+        with nav_prev:
+            if st.button("⬅️ Pagina precedente", disabled=(curr <= 1), use_container_width=True):
+                st.session_state["current_page"] = curr - 1
+                st.rerun()
+        with nav_sel:
+            selected_page = st.selectbox(
+                "Pagina corrente",
+                options=list(range(1, total_pages + 1)),
+                index=curr - 1,
+                format_func=lambda x: f"Pagina {x} di {total_pages}",
+                label_visibility="collapsed",
+            )
+            if selected_page != curr:
+                st.session_state["current_page"] = selected_page
+                st.rerun()
+        with nav_next:
+            if st.button("Pagina successiva ➡️", disabled=(curr >= total_pages), use_container_width=True):
+                st.session_state["current_page"] = curr + 1
+                st.rerun()
+
+    curr_idx = st.session_state.get("current_page", 1) - 1
+    current_img = orig_pages[curr_idx] if curr_idx < len(orig_pages) else None
+    current_md = pages_translation[curr_idx] if curr_idx < len(pages_translation) else ""
+
+    tab_interactive, tab_edit = st.tabs(
+        [f"👁️ Confronto Interattivo (Pag. {curr_idx + 1})", f"✏️ Modifica Testo (Pag. {curr_idx + 1})"]
+    )
+
+    with tab_interactive:
+        render_interactive_split_view(
+            img_bytes=current_img,
+            page_md=current_md,
+            page_idx=curr_idx + 1,
+            total_pages=total_pages,
+        )
+
+    with tab_edit:
+        col_orig_edit, col_text_edit = st.columns(2)
+        with col_orig_edit:
+            if current_img:
+                st.image(current_img, caption=f"Pagina {curr_idx + 1} di {total_pages}", use_container_width=True)
             else:
-                st.image(orig_pages[0], caption="Pagina 1 di 1", use_container_width=True)
-        else:
-            st.info("Anteprima visiva non disponibile per i file DOCX.")
-
-    with col_rev:
-        st.markdown("#### 🇮🇹 Traduzione")
-        tab_preview, tab_edit = st.tabs(["👁️ Anteprima Evidenziata", "✏️ Modifica Testo"])
-
-        with tab_edit:
-            edited_translation = st.text_area(
-                "Modifica la traduzione (lascia o rimuovi i tag [[A:...]] / [[R:...]] come preferisci):",
-                value=st.session_state["raw_translation"],
-                height=550,
-                key="edited_translation_area",
+                st.info("Anteprima visiva non disponibile per file DOCX.")
+        with col_text_edit:
+            edited_page = st.text_area(
+                f"Modifica la traduzione della pagina {curr_idx + 1}:",
+                value=current_md,
+                height=580,
+                key=f"edit_page_{curr_idx}",
             )
-            st.session_state["raw_translation"] = edited_translation
-
-        with tab_preview:
-            st.markdown(
-                f"""
-                <div style="border:1px solid #e2e8f0; border-radius:8px; padding:16px; height:550px; overflow-y:auto; background-color:#ffffff; color:#1a202c;">
-                    {render_highlighted_html(st.session_state["raw_translation"])}
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            if curr_idx < len(pages_translation):
+                st.session_state["pages_translation"][curr_idx] = edited_page
+            else:
+                st.session_state["pages_translation"].append(edited_page)
 
     st.divider()
     base_name = st.session_state.get("source_filename", "documento")
-    final_text = st.session_state["raw_translation"]
+    final_pages = st.session_state["pages_translation"]
 
     col_docx, col_pdf = st.columns(2)
     with col_docx:
         st.download_button(
             "📥 Scarica Word (.docx) Pulito",
-            data=create_docx_from_markdown(final_text),
+            data=create_docx_from_pages(final_pages),
             file_name=f"TRADOTTO_{base_name}.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             use_container_width=True,
@@ -395,7 +740,7 @@ if "raw_translation" in st.session_state:
     with col_pdf:
         st.download_button(
             "📄 Scarica PDF Pulito",
-            data=create_pdf_from_markdown(final_text),
+            data=create_pdf_from_pages(final_pages),
             file_name=f"TRADOTTO_{base_name}.pdf",
             mime="application/pdf",
             use_container_width=True,
