@@ -40,12 +40,15 @@ REGOLE TASSATIVE:
    - Se il documento ha più pagine, separa una pagina dalla successiva inserendo su una riga vuota esattamente:
      {PAGE_BREAK_MARKER}
    - Non inserire {PAGE_BREAK_MARKER} prima della prima pagina né dopo l'ultima.
-3. IMPAGINAZIONE E GERARCHIA VISIVA (equilibrata e istituzionale):
-   - Riproduci la struttura logica della pagina: usa `#` per l'intestazione principale dell'ente/documento, `##` per il titolo dell'atto, `###` per le sottosezioni.
-   - Usa `---` (linea orizzontale) per separare l'intestazione dal corpo o il corpo dal blocco firme/timbri, solo se presente visivamente nell'originale.
-   - Se il documento contiene moduli a campi (es. Nome: ..., Data di nascita: ...), organizzali in tabelle Markdown ordinate (`| Campo | Valore |`) o elenchi puliti con etichetta in grassetto (`**Campo:** Valore`), scegliendo la resa più fedele alla pagina originale.
-   - Mantieni le tabelle originali in sintassi Markdown.
-   - Segnala timbri, sigilli o firme leggibili tra parentesi quadre in corsivo, es. *[Timbro: Union Council]* o *[Firma illeggibile]*.
+3. IMPAGINAZIONE E GERARCHIA VISIVA (stile atto ufficiale tradotto):
+   - Riproduci la gerarchia della pagina originale:
+     * `#` per l'intestazione principale dell'ente/ministero (verrà centrata).
+     * `##` per il titolo dell'atto/certificato (verrà centrato).
+     * `###` per i titoli delle singole sezioni interne (verranno allineati a sinistra con evidenziazione sobria).
+   - Se il documento ha moduli a campi (es. Nome / Cognome / Data), usa tabelle Markdown pulite (`| Campo | Valore |`) che rispecchiano l'ordine e la disposizione originale.
+   - Usa `---` solo se presente un separatore visivo netto nell'originale.
+   - Inserisci blocchi di timbri, sigilli o firme leggibili come citazione Markdown su riga dedicata, es.:
+     > [Timbro: Union Council] — [Firma illeggibile]
 4. DATI ANAGRAFICI E CODICI: Nomi, cognomi, date, numeri di protocollo, codici CNIC/NADRA, passaporti, importi e toponimi devono rimanere identici all'originale.
 5. MARCATORI DI REVISIONE CON COORDINATE (obbligatori):
    - Racchiudi tra `[[A:testo|ymin,xmin,ymax,xmax]]` (Arancione) TUTTI i nomi propri di persona, date, numeri di documento/CNIC/passaporto, codici fiscali, numeri di protocollo e importi numerici da ricontrollare.
@@ -247,27 +250,42 @@ def render_interactive_split_view(img_bytes: bytes | None, page_md: str, page_id
             100% {{ transform: scale(1); }}
         }}
 
-        /* Stile documento tradotto */
+        /* Stile documento tradotto (coerente col PDF) */
         .doc-content {{
             font-size: 14px;
             line-height: 1.55;
         }}
         .doc-content h1 {{
-            font-size: 18px;
-            color: #1e3a5f;
-            border-bottom: 2px solid #2b6cb0;
+            text-align: center;
+            font-size: 17px;
+            color: #1b365d;
+            text-transform: uppercase;
+            border-bottom: 2px solid #1b365d;
             padding-bottom: 4px;
             margin-top: 0;
         }}
         .doc-content h2 {{
-            font-size: 16px;
-            color: #1e3a5f;
-            margin-top: 14px;
+            text-align: center;
+            font-size: 15px;
+            color: #2c5282;
+            margin-top: 12px;
         }}
         .doc-content h3 {{
             font-size: 14px;
-            color: #334155;
+            color: #1b365d;
+            background: #f1f5f9;
+            border-left: 3px solid #1b365d;
+            padding: 3px 8px;
             margin-top: 12px;
+        }}
+        .doc-content blockquote {{
+            margin: 10px 0;
+            padding: 6px 10px;
+            background: #f8fafc;
+            border: 1px dashed #94a3b8;
+            color: #475569;
+            font-style: italic;
+            font-size: 13px;
         }}
         .doc-content hr {{
             border: 0;
@@ -287,9 +305,9 @@ def render_interactive_split_view(img_bytes: bytes | None, page_md: str, page_id
             vertical-align: top;
         }}
         .doc-content th {{
-            background: #f1f5f9;
+            background: #edf2f7;
             font-weight: 600;
-            color: #1e293b;
+            color: #1b365d;
         }}
 
         /* Badge revisione */
@@ -410,7 +428,7 @@ def render_interactive_split_view(img_bytes: bytes | None, page_md: str, page_id
     components.html(html_code, height=660, scrolling=False)
 
 
-# 4. ESPORTAZIONE DOCX E PDF (1-a-1 con salti pagina e impaginazione curata)
+# 4. ESPORTAZIONE DOCX E PDF (1-a-1 con Auto-Fit per pagina)
 def add_formatted_runs(paragraph, text: str):
     """Supporta grassetto (**testo**) e corsivo (*testo*) nei paragrafi Word."""
     tokens = re.split(r"(\*\*.*?\*\*|\*.*?\*)", text)
@@ -474,6 +492,11 @@ def create_docx_from_pages(pages_list: list[str]) -> io.BytesIO:
                 if stripped in ("---", "***", "___"):
                     p = doc.add_paragraph("─" * 55)
                     p.runs[0].font.color.rgb = RGBColor(0x94, 0xA3, 0xB8)
+                elif stripped.startswith("> "):
+                    p = doc.add_paragraph()
+                    run = p.add_run(stripped[2:])
+                    run.italic = True
+                    run.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
                 elif stripped.startswith("### "):
                     doc.add_heading(stripped[4:], level=3)
                 elif stripped.startswith("## "):
@@ -496,13 +519,121 @@ def create_docx_from_pages(pages_list: list[str]) -> io.BytesIO:
     return docx_io
 
 
-def create_pdf_from_pages(pages_list: list[str]) -> io.BytesIO:
-    html_pages = [
-        markdown.markdown(strip_review_markers(p).strip(), extensions=["tables"])
-        for p in pages_list
-    ]
-    html_content = "<pdf:nextpage />".join(html_pages)
+# Preset di densità dal più arioso al più compatto per garantire il fit 1-a-1
+PDF_DENSITY_PRESETS = [
+    {"id": "p0", "font": "9.5pt", "lh": "1.38", "pad": "4px 6px",   "h1": "13.5pt", "h2": "11.5pt", "h3": "10pt",  "gap": "6px"},
+    {"id": "p1", "font": "8.8pt", "lh": "1.30", "pad": "3px 5px",   "h1": "12.5pt", "h2": "10.8pt", "h3": "9.3pt", "gap": "5px"},
+    {"id": "p2", "font": "8.0pt", "lh": "1.22", "pad": "2.5px 4px", "h1": "11.5pt", "h2": "10.0pt", "h3": "8.6pt", "gap": "4px"},
+    {"id": "p3", "font": "7.2pt", "lh": "1.15", "pad": "2px 4px",   "h1": "10.5pt", "h2": "9.2pt",  "h3": "8.0pt", "gap": "3px"},
+    {"id": "p4", "font": "6.5pt", "lh": "1.08", "pad": "1.5px 3px", "h1": "9.5pt",  "h2": "8.5pt",  "h3": "7.2pt", "gap": "2px"},
+]
 
+
+def _build_pdf_css(font_face_css: str) -> str:
+    """Genera il CSS istituzionale + le classi di auto-fit per ogni singola pagina."""
+    preset_rules = []
+    for p in PDF_DENSITY_PRESETS:
+        pid = p["id"]
+        preset_rules.append(f"""
+        .{pid} {{ font-size: {p["font"]}; line-height: {p["lh"]}; }}
+        .{pid} p {{ margin: 0 0 {p["gap"]} 0; }}
+        .{pid} h1 {{ font-size: {p["h1"]}; margin: 0 0 {p["gap"]} 0; }}
+        .{pid} h2 {{ font-size: {p["h2"]}; margin: {p["gap"]} 0; }}
+        .{pid} h3 {{ font-size: {p["h3"]}; margin: {p["gap"]} 0 3px 0; }}
+        .{pid} table {{ margin: {p["gap"]} 0; }}
+        .{pid} th, .{pid} td {{ padding: {p["pad"]}; font-size: {p["font"]}; }}
+        .{pid} blockquote {{ margin: {p["gap"]} 0; padding: {p["pad"]}; }}
+        """)
+
+    return f"""
+    {font_face_css}
+    @page {{
+        size: a4 portrait;
+        margin: 1.4cm 1.6cm 1.6cm 1.6cm;
+        @frame footer_frame {{
+            -pdf-frame-content: footer_content;
+            left: 1.6cm; width: 17.8cm; bottom: 0.6cm; height: 0.7cm;
+        }}
+    }}
+    body {{
+        font-family: 'UniversalFont', Helvetica, Arial, sans-serif;
+        color: #1f2937;
+    }}
+    /* Intestazione ufficiale dell'atto */
+    h1 {{
+        text-align: center;
+        color: #1b365d;
+        font-weight: bold;
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+        border-bottom: 1.5pt solid #1b365d;
+        padding-bottom: 4px;
+    }}
+    h2 {{
+        text-align: center;
+        color: #2c5282;
+        font-weight: bold;
+    }}
+    /* Sottosezioni interne con barra laterale sobria */
+    h3 {{
+        text-align: left;
+        color: #1b365d;
+        background-color: #f1f5f9;
+        border-left: 3pt solid #1b365d;
+        padding: 3px 7px;
+        font-weight: bold;
+    }}
+    hr {{
+        border: 0;
+        border-top: 0.75pt solid #cbd5e1;
+        margin: 6px 0;
+    }}
+    /* Tabelle pulite e stampabili */
+    table {{
+        width: 100%;
+        border-collapse: collapse;
+    }}
+    th, td {{
+        border: 0.6pt solid #cbd5e1;
+        text-align: left;
+        vertical-align: top;
+    }}
+    th {{
+        background-color: #edf2f7;
+        color: #1b365d;
+        font-weight: bold;
+    }}
+    /* Blocco dedicato a timbri, sigilli e firme */
+    blockquote {{
+        background-color: #f8fafc;
+        border: 0.75pt dashed #94a3b8;
+        color: #475569;
+        font-style: italic;
+    }}
+    ul, ol {{
+        margin: 2px 0 6px 0;
+        padding-left: 16px;
+    }}
+    #footer_content {{
+        text-align: right;
+        font-size: 8pt;
+        color: #64748b;
+        border-top: 0.5pt solid #e2e8f0;
+        padding-top: 3px;
+    }}
+    {"".join(preset_rules)}
+    """
+
+
+def _count_pdf_pages(html_str: str) -> int:
+    """Renderizza in memoria e conta quante pagine PDF genera."""
+    buf = io.BytesIO()
+    pisa.CreatePDF(html_str, dest=buf)
+    pdf_bytes = buf.getvalue()
+    return max(1, len(re.findall(rb"/Type\s*/Page\b", pdf_bytes)))
+
+
+def create_pdf_from_pages(pages_list: list[str]) -> io.BytesIO:
     font_paths = [
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/Library/Fonts/Arial Unicode.ttf",
@@ -514,33 +645,44 @@ def create_pdf_from_pages(pages_list: list[str]) -> io.BytesIO:
         if font_path
         else ""
     )
+    full_css = _build_pdf_css(font_face_css)
 
-    styled_html = f"""
-    <!DOCTYPE html>
+    fitted_html_pages = []
+    for raw_page in pages_list:
+        clean_md = strip_review_markers(raw_page).strip()
+        page_body = markdown.markdown(clean_md, extensions=["tables"])
+
+        # Trova il preset più leggibile che fa stare questa pagina in 1 sola facciata A4
+        chosen_pid = PDF_DENSITY_PRESETS[-1]["id"]
+        for preset in PDF_DENSITY_PRESETS:
+            pid = preset["id"]
+            test_html = f"""<!DOCTYPE html>
+            <html><head><meta charset="utf-8"><style>{full_css}</style></head>
+            <body><div class="{pid}">{page_body}</div></body></html>"""
+            if _count_pdf_pages(test_html) <= 1:
+                chosen_pid = pid
+                break
+
+        fitted_html_pages.append(f'<div class="{chosen_pid}">{page_body}</div>')
+
+    combined_body = "<pdf:nextpage />".join(fitted_html_pages)
+    final_html = f"""<!DOCTYPE html>
     <html>
     <head>
         <meta charset="utf-8">
-        <style>
-            {font_face_css}
-            @page {{ size: a4 portrait; margin: 1.8cm 2cm; }}
-            body {{ font-family: 'UniversalFont', Arial, sans-serif; font-size: 10pt; color: #222; line-height: 1.48; }}
-            h1 {{ font-size: 14.5pt; color: #1a365d; border-bottom: 1.5px solid #2b6cb0; padding-bottom: 4px; margin-bottom: 10px; }}
-            h2 {{ font-size: 12.5pt; color: #1a365d; margin-top: 12px; margin-bottom: 6px; }}
-            h3 {{ font-size: 11pt; color: #2d3748; margin-top: 10px; margin-bottom: 4px; }}
-            hr {{ border: 0; border-top: 1px solid #cbd5e0; margin: 10px 0; }}
-            p {{ margin: 4px 0 8px 0; }}
-            table {{ width: 100%; border-collapse: collapse; margin: 8px 0 12px 0; }}
-            th, td {{ border: 1px solid #cbd5e0; padding: 5px 8px; text-align: left; font-size: 9.2pt; vertical-align: top; }}
-            th {{ background-color: #edf2f7; font-weight: bold; color: #1a202c; }}
-        </style>
+        <style>{full_css}</style>
     </head>
     <body>
-        {html_content}
+        <div id="footer_content">
+            Pag. <pdf:pagenumber /> / <pdf:pagecount />
+        </div>
+        {combined_body}
     </body>
     </html>
     """
+
     pdf_io = io.BytesIO()
-    pisa.CreatePDF(styled_html, dest=pdf_io)
+    pisa.CreatePDF(final_html, dest=pdf_io)
     pdf_io.seek(0)
     return pdf_io
 
